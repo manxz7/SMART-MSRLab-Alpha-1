@@ -13,7 +13,8 @@
 #   http://localhost:8000/docs   ← interactive test page
 # ============================================================
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
+from typing import Optional
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
@@ -220,20 +221,26 @@ def _extract_brand_vision(image_bytes: bytes) -> dict:
         #   - Terang definisi BRAND vs PRODUCT dengan contoh
         #   - Minta keywords tambahan (nama lain yang nampak pada label)
         #   - Contoh output diberikan supaya model ikut format dengan betul
+        # Nota: JANGAN letak contoh nama brand sebenar dalam prompt.
+        # Ujian rak (backend/poc) menunjukkan bila gambar kecil/kabur, model
+        # menyalin contoh dari prompt (cth. "Ricola", "Gardenia Full Cream Milk")
+        # walaupun produk itu tiada dalam gambar.
         improved_prompt = (
             "You are analyzing a product packaging image.\n\n"
-            "Identify the following:\n"
+            "Read ONLY text that is actually visible on the packaging and identify:\n"
             "1. BRAND: The manufacturer or brand name — usually the LARGEST or most "
-            "prominent text on the packaging. Examples: 'Ricola', 'Nestle', \"Munchy's\", "
-            "'F&N', 'Dutch Lady', 'Gardenia'\n"
+            "prominent text on the packaging.\n"
             "2. PRODUCT: The specific product name or variant — usually smaller text "
-            "below the brand. Examples: 'Original', 'Swiss Herb Candy', 'Full Cream Milk'\n"
-            "3. KEYWORDS: Any other important text visible on the label that could help "
-            "identify this product (ingredients, certifications, product line). "
-            "Maximum 3 keywords.\n\n"
-            "Reply ONLY in this exact JSON format, no explanation:\n"
-            "{\"brand\": \"brand name here\", \"product\": \"product name here\", "
-            "\"keywords\": [\"keyword1\", \"keyword2\"]}"
+            "near the brand.\n"
+            "3. KEYWORDS: Up to 3 other words visible on the label that help identify "
+            "this product (flavour, product line, size).\n\n"
+            "Rules:\n"
+            "- Copy the words exactly as printed. Do not translate or invent.\n"
+            "- If the brand text is too small, blurry or not visible, use \"UNKNOWN\" "
+            "for brand. Never guess a brand.\n"
+            "- If the product name is not readable, use \"\" for product.\n\n"
+            "Reply ONLY in this JSON format, no explanation:\n"
+            "{\"brand\": \"...\", \"product\": \"...\", \"keywords\": [\"...\"]}"
         )
 
         response = http_requests.post(
@@ -877,6 +884,7 @@ async def lifespan(app: FastAPI):
     """Load AI models when API starts, release on shutdown."""
     _load_certified_bodies()
     _load_ocr_model()
+    _ensure_feedback_table()
     yield
 
 
@@ -1177,13 +1185,13 @@ def list_categories():
 # ENDPOINT 5: Scan Product Image
 # ─────────────────────────────────────────────
 @app.post("/scan-image")
-async def scan_image(file: UploadFile = File(...)):
+def scan_image(file: UploadFile = File(...)):
     ct = (file.content_type or "").lower()
     if ct and not ct.startswith("image/") and ct != "application/octet-stream":
         raise HTTPException(status_code=400, detail="Only image files are accepted.")
 
     try:
-        image_bytes = await file.read()
+        image_bytes = file.file.read()
         if len(image_bytes) > 10 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="Image too large. Maximum 10 MB.")
     except HTTPException:
@@ -1193,6 +1201,10 @@ async def scan_image(file: UploadFile = File(...)):
 
     # METHOD 1: Qwen Vision
     vision_result = _extract_brand_vision(image_bytes)
+    # Buang "UNKNOWN" — jangan cari perkataan itu dalam DB JAKIM
+    for _k in ("brand", "product"):
+        if _k in vision_result:
+            vision_result[_k] = _clean_field(vision_result.get(_k))
     vision_halal  = []
     if vision_result.get("brand") or vision_result.get("product"):
         vision_texts = [v for v in [
@@ -1230,12 +1242,29 @@ async def scan_image(file: UploadFile = File(...)):
     else:
         detection_method = "none"
 
+    # Senarai calon versi baru (brand mesti sepadan + undi pengguna) untuk skrin
+    # "Produk mana yang anda lihat?". halal_records dikekalkan untuk app versi lama.
+    candidates_block = {"brand_found": False, "candidates": [], "suggested": None}
+    if vision_result.get("brand"):
+        try:
+            found = _find_candidates(vision_result["brand"], vision_result.get("product", ""),
+                                     vision_result.get("keywords"), limit=10)
+            candidates_block = {
+                "brand_found": bool(found["brands"]),
+                "candidates":  found["candidates"],
+                "suggested":   _top_confirmed(vision_result["brand"],
+                                              vision_result.get("product", "")),
+            }
+        except Exception as e:
+            print(f"[Candidates] scan-image: {e}")
+
     return {
         "vision_result":    vision_result,
         "ocr_texts":        ocr_texts,
         "halal_records":    merged_halal,
         "halal_count":      len(merged_halal),
         "detection_method": detection_method,
+        **candidates_block,
         "note": (
             "Vision LLM (Qwen2.5-VL) reads brand/product name from image. "
             "PaddleOCR is fallback if Vision finds nothing."
@@ -1243,17 +1272,407 @@ async def scan_image(file: UploadFile = File(...)):
     }
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# MODUL: KENAL PASTI PRODUK + BELAJAR DARI PENGGUNA
+#
+# Aliran (dikongsi oleh "Scan Product" dan "Live Scan Rak"):
+#   1. /identify-shelf  → app hantar crop produk → dapat NAMA sahaja (tiada label HALAL)
+#   2. /candidates      → pengguna tekan label → senarai produk JAKIM yang brand-nya SEPADAN
+#   3. /scan-feedback   → pengguna pilih produk yang betul → disimpan dalam scan_feedback
+#   4. Pilihan yang sama berulang kali naik ke atas senarai /candidates, dan selepas
+#      FEEDBACK_MIN_VOTES undi, /identify-shelf terus mencadangkannya ("app belajar").
+#
+# Prinsip keselamatan: sistem TIDAK sesekali melabel HALAL berdasarkan tekaan AI.
+# Status halal hanya ditunjuk untuk rekod JAKIM yang brand-nya sepadan dan dipilih pengguna.
+# ═════════════════════════════════════════════════════════════════════════════
+FEEDBACK_MIN_VOTES = int(os.environ.get("FEEDBACK_MIN_VOTES", "3"))
+SHELF_MAX_CROPS    = 12      # had crop untuk satu panggilan /identify-shelf
+SHELF_MIN_SIDE_PX  = 48      # crop lebih kecil dari ini tak boleh dibaca — langkau
+_UNKNOWN_VALUES    = {"", "unknown", "n/a", "na", "none", "null", "-"}
+_PRODUCT_COLUMNS   = """id, category, comp_code,
+                        company_ner AS company, brand_ner AS brand,
+                        product_ner AS product_name, address_ner AS address,
+                        expiry, ner_confidence"""
+
+
+def _ensure_feedback_table():
+    """Cipta jadual scan_feedback jika belum wujud (dipanggil semasa server start)."""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS scan_feedback (
+                id                BIGSERIAL PRIMARY KEY,
+                created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+                source            TEXT,          -- 'scan_product' | 'live_scan'
+                read_brand        TEXT,          -- apa yang AI baca
+                read_product      TEXT,
+                read_key          TEXT,          -- versi dinormalkan, untuk kumpul undi
+                chosen_product_id INTEGER,       -- halal_products.id (NULL = tiada dalam senarai)
+                not_in_list       BOOLEAN NOT NULL DEFAULT FALSE,
+                image             BYTEA,         -- crop gambar (dataset masa depan)
+                image_mime        TEXT,
+                device_id         TEXT
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_scan_feedback_read_key "
+                    "ON scan_feedback (read_key)")
+        conn.commit()
+        cur.close()
+        release_db_connection(conn)
+        print("[Feedback] Jadual scan_feedback sedia")
+    except Exception as e:
+        print(f"[Feedback] AMARAN: gagal sediakan jadual scan_feedback — {e}")
+
+
+def _clean_field(value) -> str:
+    """Buang nilai kosong/UNKNOWN dari jawapan AI."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    return "" if value.lower() in _UNKNOWN_VALUES else value
+
+
+def _read_key(brand: str, product: str) -> str:
+    """Kunci untuk kumpul undi: 'lipton|ekstra kaw'. Sama walaupun huruf/tanda baca beza."""
+    return f"{_normalize_text(brand).lower()}|{_normalize_text(product).lower()}"
+
+
+def _find_candidates(brand: str, product: str = "", keywords=None, limit: int = 10) -> dict:
+    """
+    Senarai produk JAKIM untuk pengguna pilih.
+
+    Peraturan utama: rekod MESTI dari brand yang sepadan dengan apa yang AI baca
+    (sama ada mengandungi teks brand, atau ejaan hampir sama melalui pg_trgm —
+    cth. 'Dipton' → 'LIPTON'). Ini menghalang kes seperti 'Kopiko' dipadan
+    dengan 'APITO BAGUETTE MIX'.
+
+    Susunan: undi pengguna (paling kerap dipilih) → persamaan nama produk.
+    """
+    brand = _clean_field(brand)
+    product = _clean_field(product)
+    if len(_normalize_text(brand)) < 2:
+        return {"brands": [], "candidates": []}
+
+    norm_brand = _normalize_text(brand).lower()
+    product_text = " ".join([product] + [k for k in (keywords or []) if isinstance(k, str)]).strip()
+    key = _read_key(brand, product)
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+
+        # 1) Cari brand JAKIM yang sepadan — berhenti di peringkat pertama yang berjaya:
+        #    T1 brand_exact : brand sama tepat           ('LIPTON' = 'Lipton')
+        #    T2 brand_word  : brand sebagai perkataan    ('Agro' dalam 'AGRO COCO')
+        #    T3 brand_fuzzy : ejaan hampir sama (pg_trgm) ('Dipton' → 'LIPTON')
+        #    T4 product_name: brand_ner kosong tetapi nama brand ada dalam nama produk
+        #                     → app MESTI papar amaran "brand tidak disahkan"
+        NORM_BRAND_COL = "REGEXP_REPLACE(LOWER(brand_ner), '[^a-z0-9 ]', '', 'g')"
+        word_re = r"\m" + re.escape(norm_brand) + r"\M"
+        brands, match_type = [], None
+
+        cur.execute(f"SELECT DISTINCT brand_ner AS brand FROM halal_products "
+                    f"WHERE {NORM_BRAND_COL} = %s LIMIT 5", (norm_brand,))
+        brands = [r["brand"] for r in cur.fetchall() if r["brand"]]
+        if brands:
+            match_type = "brand_exact"
+
+        if not brands and len(norm_brand) >= 3:
+            cur.execute(
+                f"""
+                SELECT brand_ner AS brand, COUNT(*) AS n FROM halal_products
+                WHERE {NORM_BRAND_COL} ~ %s AND LENGTH(brand_ner) < 60
+                GROUP BY brand_ner ORDER BY LENGTH(brand_ner), n DESC LIMIT 5
+                """,
+                (word_re,),
+            )
+            brands = [r["brand"] for r in cur.fetchall() if r["brand"]]
+            if brands:
+                match_type = "brand_word"
+
+        if not brands and len(norm_brand) >= 4:
+            try:  # AI salah baca 1-2 huruf
+                cur.execute(
+                    f"""
+                    SELECT brand_ner AS brand, MAX(similarity({NORM_BRAND_COL}, %s)) AS sim
+                    FROM halal_products
+                    WHERE brand_ner IS NOT NULL AND LENGTH(brand_ner) < 60
+                      AND ABS(LENGTH(brand_ner) - %s) <= 2
+                      AND similarity({NORM_BRAND_COL}, %s) >= 0.38
+                    GROUP BY brand_ner ORDER BY sim DESC LIMIT 3
+                    """,
+                    (norm_brand, len(norm_brand), norm_brand),
+                )
+                brands = [r["brand"] for r in cur.fetchall() if r["brand"]]
+                if brands:
+                    match_type = "brand_fuzzy"
+            except Exception as e:  # pg_trgm tiada — teruskan tanpa fuzzy
+                conn.rollback()
+                print(f"[Candidates] fuzzy brand dilangkau: {e}")
+
+        if not brands:
+            # T4: rekod tanpa brand_ner, nama brand muncul dalam nama produk
+            cur.execute(
+                f"""
+                SELECT {_PRODUCT_COLUMNS}, 0 AS votes, 0.0 AS match_score
+                FROM halal_products
+                WHERE (brand_ner IS NULL OR brand_ner = '')
+                  AND REGEXP_REPLACE(LOWER(product_ner), '[^a-z0-9 ]', '', 'g') ~ %s
+                ORDER BY product_ner LIMIT %s
+                """,
+                (word_re, limit),
+            )
+            rows = [dict(r, match_type="product_name") for r in cur.fetchall()]
+            cur.close()
+            return {"brands": [], "candidates": rows}
+
+        # 2) Produk dari brand tersebut, disusun ikut undi + persamaan nama
+        sim_sql = "0"
+        if product_text:
+            try:
+                cur.execute("SELECT similarity('a', 'a')")
+                sim_sql = "similarity(LOWER(COALESCE(p.product_ner, '')), %s)"
+            except Exception:
+                conn.rollback()
+        sql = f"""
+            SELECT {_PRODUCT_COLUMNS.replace('id,', 'p.id,', 1)},
+                   COALESCE(v.votes, 0) AS votes,
+                   {sim_sql} AS match_score
+            FROM halal_products p
+            LEFT JOIN (
+                SELECT chosen_product_id, COUNT(*) AS votes
+                FROM scan_feedback
+                WHERE read_key = %s AND chosen_product_id IS NOT NULL
+                GROUP BY chosen_product_id
+            ) v ON v.chosen_product_id = p.id
+            WHERE p.brand_ner = ANY(%s)
+            ORDER BY votes DESC, match_score DESC, p.product_ner
+            LIMIT %s
+        """
+        # Urutan %s dalam SQL: [persamaan produk], read_key, senarai brand, limit
+        params = ([product_text.lower()] if sim_sql != "0" else []) + [key, brands, limit]
+        cur.execute(sql, params)
+        rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            r["match_score"] = round(float(r["match_score"] or 0), 3)
+            r["match_type"] = match_type
+        cur.close()
+        return {"brands": brands, "candidates": rows}
+    finally:
+        release_db_connection(conn)
+
+
+def _top_confirmed(brand: str, product: str):
+    """Produk yang pengguna sahkan sekurang-kurangnya FEEDBACK_MIN_VOTES kali untuk bacaan ini."""
+    key = _read_key(brand, product)
+    if key == "|":
+        return None
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(
+            f"""
+            SELECT {_PRODUCT_COLUMNS.replace('id,', 'p.id,', 1)}, v.votes
+            FROM (
+                SELECT chosen_product_id, COUNT(*) AS votes FROM scan_feedback
+                WHERE read_key = %s AND chosen_product_id IS NOT NULL
+                GROUP BY chosen_product_id
+            ) v JOIN halal_products p ON p.id = v.chosen_product_id
+            WHERE v.votes >= %s
+            ORDER BY v.votes DESC LIMIT 1
+            """,
+            (key, FEEDBACK_MIN_VOTES),
+        )
+        row = cur.fetchone()
+        cur.close()
+        return dict(row) if row else None
+    except Exception as e:
+        conn.rollback()
+        print(f"[Feedback] _top_confirmed: {e}")
+        return None
+    finally:
+        release_db_connection(conn)
+
+
+def _read_uploaded_image(file: UploadFile) -> bytes:
+    ct = (file.content_type or "").lower()
+    if ct and not ct.startswith("image/") and ct != "application/octet-stream":
+        raise HTTPException(status_code=400, detail="Only image files are accepted.")
+    data = file.file.read()
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Image too large. Maximum 10 MB.")
+    return data
+
+
+def _identify_one_crop(index: int, image_bytes: bytes) -> dict:
+    """Baca nama satu crop. Crop terlalu kecil dilangkau (AI cenderung meneka)."""
+    try:
+        w, h = Image.open(io.BytesIO(image_bytes)).size
+    except Exception:
+        return {"index": index, "readable": False, "reason": "invalid_image"}
+    if min(w, h) < SHELF_MIN_SIDE_PX:
+        return {"index": index, "readable": False, "reason": "too_small"}
+
+    v = _extract_brand_vision(image_bytes)
+    brand, product = _clean_field(v.get("brand")), _clean_field(v.get("product"))
+    keywords = [k for k in (v.get("keywords") or []) if isinstance(k, str) and _clean_field(k)]
+    result = {
+        "index": index,
+        "readable": bool(brand),
+        "brand": brand,
+        "product": product,
+        "keywords": keywords[:3],
+        "label": f"{brand} {product}".strip(),
+        "suggested": None,
+    }
+    if brand:
+        result["suggested"] = _top_confirmed(brand, product)
+    return result
+
+
+# ─────────────────────────────────────────────
+# ENDPOINT 5b: Kenal pasti banyak produk sekaligus (Live Scan Rak)
+# ─────────────────────────────────────────────
+@app.post("/identify-shelf")
+def identify_shelf(files: list[UploadFile] = File(...)):
+    """
+    Terima sehingga 12 crop produk (dari pengesan YOLO di telefon) dan pulangkan
+    NAMA setiap satu — tiada status halal di sini. Crop diproses serentak supaya
+    jumlah masa ≈ masa satu crop.
+
+    Jawapan setiap item:
+      readable  — false jika AI tak dapat baca brand (app papar kotak kelabu)
+      label     — teks untuk dilukis atas kotak, cth. "Lipton Ekstra Kaw"
+      suggested — rekod JAKIM yang telah disahkan pengguna ≥ FEEDBACK_MIN_VOTES kali
+                  untuk bacaan yang sama (null jika belum cukup data)
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="No images uploaded.")
+    if len(files) > SHELF_MAX_CROPS:
+        raise HTTPException(status_code=400,
+                            detail=f"Maximum {SHELF_MAX_CROPS} crops per request.")
+    images = [_read_uploaded_image(f) for f in files]
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(6, len(images))) as pool:
+        items = list(pool.map(lambda iv: _identify_one_crop(*iv), enumerate(images)))
+    return {"count": len(items), "items": items}
+
+
+# ─────────────────────────────────────────────
+# ENDPOINT 5c: Senarai calon "Produk mana yang anda lihat?"
+# ─────────────────────────────────────────────
+@app.get("/candidates")
+def candidates(
+    brand: str = Query(..., min_length=1, description="Brand yang dibaca AI"),
+    product: str = Query("", description="Nama produk yang dibaca AI"),
+    limit: int = Query(10, ge=1, le=50),
+):
+    """
+    Produk JAKIM dari brand yang SEPADAN sahaja, disusun ikut undi pengguna dan
+    persamaan nama. Jika 'brands' kosong → brand tiada dalam pangkalan data JAKIM
+    (app patut papar "Tidak dijumpai dalam direktori JAKIM", BUKAN halal).
+    """
+    try:
+        result = _find_candidates(brand, product, limit=limit)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Candidate search failed: {e}")
+    return {
+        "brand": brand,
+        "product": product,
+        "brand_found": bool(result["brands"]),
+        "matched_brands": result["brands"],
+        "count": len(result["candidates"]),
+        "candidates": result["candidates"],
+    }
+
+
+# ─────────────────────────────────────────────
+# ENDPOINT 5d: Simpan pilihan pengguna ("train")
+# ─────────────────────────────────────────────
+@app.post("/scan-feedback")
+def scan_feedback(
+    read_brand: str = Form(...),
+    read_product: str = Form(""),
+    chosen_product_id: Optional[int] = Form(None),
+    not_in_list: bool = Form(False),
+    source: str = Form("scan_product"),
+    device_id: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+):
+    """
+    Rekod pilihan pengguna. Hantar SAMA ADA chosen_product_id (produk dipilih)
+    ATAU not_in_list=true (tiada padanan dalam senarai). Gambar crop disertakan
+    jika ada — ia menjadi dataset untuk 'ingatan gambar' (Fasa 2).
+    """
+    if chosen_product_id is None and not not_in_list:
+        raise HTTPException(status_code=400,
+                            detail="Provide chosen_product_id or not_in_list=true.")
+    if source not in ("scan_product", "live_scan"):
+        raise HTTPException(status_code=400, detail="source must be scan_product or live_scan.")
+
+    image_bytes, mime = None, None
+    if file is not None:
+        image_bytes = _read_uploaded_image(file)
+        try:
+            mime = f"image/{(Image.open(io.BytesIO(image_bytes)).format or 'jpeg').lower()}"
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid image.")
+
+    key = _read_key(read_brand, read_product)
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        if chosen_product_id is not None:
+            cur.execute("SELECT 1 FROM halal_products WHERE id = %s", (chosen_product_id,))
+            if cur.fetchone() is None:
+                raise HTTPException(status_code=404, detail="chosen_product_id not found.")
+        cur.execute(
+            """
+            INSERT INTO scan_feedback (source, read_brand, read_product, read_key,
+                                       chosen_product_id, not_in_list, image, image_mime,
+                                       device_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (source, read_brand[:200], read_product[:200], key,
+             None if not_in_list else chosen_product_id, not_in_list,
+             psycopg2.Binary(image_bytes) if image_bytes else None, mime, device_id[:100]),
+        )
+        feedback_id = cur.fetchone()[0]
+        votes = 0
+        if chosen_product_id is not None and not not_in_list:
+            cur.execute(
+                "SELECT COUNT(*) FROM scan_feedback WHERE read_key = %s AND chosen_product_id = %s",
+                (key, chosen_product_id),
+            )
+            votes = cur.fetchone()[0]
+        conn.commit()
+        cur.close()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not save feedback: {e}")
+    finally:
+        release_db_connection(conn)
+
+    return {"saved": True, "feedback_id": feedback_id, "read_key": key, "votes": votes,
+            "confirmed": votes >= FEEDBACK_MIN_VOTES}
+
+
 # ─────────────────────────────────────────────
 # ENDPOINT 6: JAKIM Certified Body Logo Scanner
 # ─────────────────────────────────────────────
 @app.post("/scan-logo")
-async def scan_logo(file: UploadFile = File(...)):
+def scan_logo(file: UploadFile = File(...)):
     ct = (file.content_type or "").lower()
     if ct and not ct.startswith("image/") and ct != "application/octet-stream":
         raise HTTPException(status_code=400, detail="Only image files are accepted.")
 
     try:
-        image_bytes = await file.read()
+        image_bytes = file.file.read()
         if len(image_bytes) > 10 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="Image too large. Maximum 10 MB.")
     except HTTPException:
@@ -1303,13 +1722,13 @@ async def scan_logo(file: UploadFile = File(...)):
 # Sama seperti /scan-image tapi cari dalam Premis Makanan JAKIM
 # ─────────────────────────────────────────────
 @app.post("/scan-premises")
-async def scan_premises(file: UploadFile = File(...)):
+def scan_premises(file: UploadFile = File(...)):
     ct = (file.content_type or "").lower()
     if ct and not ct.startswith("image/") and ct != "application/octet-stream":
         raise HTTPException(status_code=400, detail="Only image files are accepted.")
 
     try:
-        image_bytes = await file.read()
+        image_bytes = file.file.read()
         if len(image_bytes) > 10 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="Image too large. Maximum 10 MB.")
     except HTTPException:

@@ -179,6 +179,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         const SizedBox(height: 10),
                         TextField(
                           controller: _apiUrlController,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          textCapitalization: TextCapitalization.none,
                           decoration: InputDecoration(
                             hintText: 'https://xxxx.ngrok-free.app',
                             border: const OutlineInputBorder(),

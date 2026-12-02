@@ -14,6 +14,7 @@ import 'package:timezone/data/latest.dart' as tz;
 
 import 'screens/home_screen.dart';
 import 'services/notification_service.dart';
+import 'services/product_match_service.dart';
 
 // ─────────────────────────────────────────────
 // API CONFIGURATION
@@ -25,9 +26,17 @@ import 'services/notification_service.dart';
 // ─────────────────────────────────────────────
 /// Reads the API server URL from settings at call time.
 /// Defaults to the local network address; override in Settings → API Server.
-String get apiBaseUrl =>
-    gPrefs.getString('api_url') ??
-    'https://halal-app.smartnode.my';
+String get apiBaseUrl {
+  const fallback = 'https://halal-app.smartnode.my';
+  var url = (gPrefs.getString('api_url') ?? '').trim();
+  if (url.isEmpty) return fallback;
+  // Kemaskan input pengguna: papan kekunci iPhone sering tambah '/' di hujung
+  // atau huruf besar — 'https://x.my/' akan jadi 'https://x.my//search' → 404.
+  url = url.replaceAll(RegExp(r'/+$'), '');
+  if (!url.toLowerCase().startsWith('http')) url = 'https://$url';
+  final scheme = url.substring(0, url.indexOf(':')).toLowerCase();
+  return scheme + url.substring(url.indexOf(':'));
+}
 
 // ─────────────────────────────────────────────
 // GLOBAL SHARED PREFERENCES
@@ -141,6 +150,13 @@ class ScanResult {
   final List<HalalProduct> halalRecords;
   final Map<String, dynamic>? visionResult;
 
+  // Medan baru (server dengan modul kenal pasti + maklum balas).
+  // hasCandidateData = false bila server masih versi lama → guna paparan lama.
+  final bool hasCandidateData;
+  final bool brandFound;
+  final List<ProductCandidate> candidates;
+  final ProductCandidate? suggested;
+
   ScanResult({
     required this.ocrTexts,
     required this.matchedProduct,
@@ -149,7 +165,14 @@ class ScanResult {
     required this.detectionMethod,
     required this.halalRecords,
     this.visionResult,
+    this.hasCandidateData = false,
+    this.brandFound = false,
+    this.candidates = const [],
+    this.suggested,
   });
+
+  String get visionBrand => (visionResult?['brand'] ?? '').toString().trim();
+  String get visionProduct => (visionResult?['product'] ?? '').toString().trim();
 
   factory ScanResult.fromJson(Map<String, dynamic> json) {
     final List records = json['halal_records'] ?? [];
@@ -162,6 +185,14 @@ class ScanResult {
       detectionMethod: json['detection_method'] ?? 'none',
       halalRecords:    records.map((r) => HalalProduct.fromJson(r)).toList(),
       visionResult:    json['vision_result'] != null ? Map<String, dynamic>.from(json['vision_result']) : null,
+      hasCandidateData: json.containsKey('candidates'),
+      brandFound:      json['brand_found'] == true,
+      candidates:      (json['candidates'] as List? ?? [])
+          .map((c) => ProductCandidate.fromJson(c as Map<String, dynamic>))
+          .toList(),
+      suggested:       json['suggested'] is Map<String, dynamic>
+          ? ProductCandidate.fromJson(json['suggested'] as Map<String, dynamic>)
+          : null,
     );
   }
 }

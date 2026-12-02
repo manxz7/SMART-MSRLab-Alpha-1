@@ -14,6 +14,8 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../main.dart'; // import ApiService, ScanResult, HalalProduct
+import '../widgets/product_picker_sheet.dart'; // module dikongsi: pilih produk + status halal
+import 'logo_scan_screen.dart';
 
 // ─────────────────────────────────────────────
 // ScannerScreen — Widget utama untuk skrin ini
@@ -266,10 +268,206 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
             // ── Papar Result Scan (jika ada) ─────────────
             // _ScanResultCard adalah widget berasingan di bawah
-            if (_result != null) _ScanResultCard(result: _result!),
+            if (_result != null)
+              _result!.hasCandidateData
+                  // Server baharu → aliran "pilih produk yang tepat" (app belajar)
+                  ? _MatchResultCard(result: _result!, imageFile: _image!)
+                  // Server lama → paparan asal
+                  : _ScanResultCard(result: _result!),
           ],
         ),
       ),
+    );
+  }
+}
+
+
+// ─────────────────────────────────────────────
+// _MatchResultCard — aliran baharu (server dengan /candidates)
+//
+//   1. Papar apa yang AI baca (brand + produk) — BUKAN label HALAL
+//   2. Jika pengguna lain sudah sahkan produk ini → papar cadangan
+//   3. Butang "Pilih produk yang tepat" → bottom sheet (module dikongsi)
+//   4. Tiada padanan → arahkan ke Scan Logo Halal
+// ─────────────────────────────────────────────
+class _MatchResultCard extends StatelessWidget {
+  final ScanResult result;
+  final File imageFile;
+  const _MatchResultCard({required this.result, required this.imageFile});
+
+  Future<void> _openPicker(BuildContext context) async {
+    final bytes = await imageFile.readAsBytes();
+    if (!context.mounted) return;
+    await openProductPicker(
+      context,
+      brand: result.visionBrand,
+      product: result.visionProduct,
+      source: 'scan_product',
+      imageBytes: bytes,
+      initialCandidates: result.candidates,
+      brandFound: result.brandFound,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    final brand = result.visionBrand;
+    final product = result.visionProduct;
+    final suggested = result.suggested;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // ── Apa yang AI baca ───────────────────────────────
+        Card(
+          elevation: 1,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(children: [
+              CircleAvatar(
+                backgroundColor: primary.withValues(alpha: 0.1),
+                child: Icon(Icons.visibility, color: primary),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('AI membaca', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+                  const SizedBox(height: 2),
+                  Text(
+                    brand.isEmpty ? 'Brand tidak dapat dibaca' : '$brand $product'.trim(),
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ]),
+              ),
+            ]),
+          ),
+        ),
+        const SizedBox(height: 10),
+
+        // ── Cadangan yang disahkan pengguna lain ──────────
+        if (suggested != null)
+          Card(
+            color: Colors.green.shade50,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: Colors.green.shade200),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  Icon(Icons.groups_rounded, color: Colors.green.shade700, size: 20),
+                  const SizedBox(width: 6),
+                  Text('Disahkan oleh ${suggested.votes} pengguna',
+                      style: TextStyle(color: Colors.green.shade800, fontWeight: FontWeight.w600)),
+                ]),
+                const SizedBox(height: 8),
+                Text(suggested.product.productName,
+                    style: const TextStyle(fontWeight: FontWeight.bold)),
+                Text(suggested.product.company,
+                    style: TextStyle(fontSize: 12, color: Colors.grey[700])),
+                const SizedBox(height: 10),
+                Row(children: [
+                  Expanded(
+                    child: ElevatedButton(
+                      onPressed: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => HalalStatusScreen(
+                              product: suggested.product, votes: suggested.votes),
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: primary, foregroundColor: Colors.white),
+                      child: const Text('Lihat status halal'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(onPressed: () => _openPicker(context), child: const Text('Bukan ini')),
+                ]),
+              ]),
+            ),
+          )
+
+        // ── Ada calon → minta pengguna pilih ──────────────
+        else if (result.candidates.isNotEmpty)
+          Card(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: primary.withValues(alpha: 0.3)),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text(
+                  '${result.candidates.length} produk JAKIM ditemui untuk brand ini',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Pilih produk yang sama dengan pembungkusan untuk melihat status halal.',
+                  style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                ),
+                const SizedBox(height: 12),
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.checklist_rounded),
+                  label: const Text('Pilih produk yang tepat'),
+                  onPressed: () => _openPicker(context),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: primary,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                ),
+              ]),
+            ),
+          )
+
+        // ── Tiada padanan ─────────────────────────────────
+        else
+          Card(
+            color: Colors.orange.shade50,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Row(children: [
+                  Icon(Icons.warning_amber_rounded, color: Colors.orange.shade700),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      brand.isEmpty
+                          ? 'AI tidak dapat membaca brand. Cuba ambil gambar lebih dekat dan terang.'
+                          : 'Brand "$brand" tidak dijumpai dalam direktori halal JAKIM.',
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 6),
+                const Text(
+                  'Ini tidak semestinya bermaksud tidak halal — produk import mungkin '
+                  'disahkan oleh badan halal luar negara.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.verified_outlined),
+                  label: const Text('Semak logo halal (Scan Logo)'),
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const LogoScanScreen()),
+                  ),
+                ),
+                if (brand.isNotEmpty)
+                  TextButton(
+                    onPressed: () => _openPicker(context),
+                    child: const Text('Laporkan: produk ini tiada dalam senarai'),
+                  ),
+              ]),
+            ),
+          ),
+      ],
     );
   }
 }

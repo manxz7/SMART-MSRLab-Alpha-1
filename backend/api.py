@@ -1361,21 +1361,60 @@ def _find_candidates(brand: str, product: str = "", keywords=None, limit: int = 
     try:
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
-        # 1) Cari brand JAKIM yang sepadan — berhenti di peringkat pertama yang berjaya:
-        #    T1 brand_exact : brand sama tepat           ('LIPTON' = 'Lipton')
-        #    T2 brand_word  : brand sebagai perkataan    ('Agro' dalam 'AGRO COCO')
-        #    T3 brand_fuzzy : ejaan hampir sama (pg_trgm) ('Dipton' → 'LIPTON')
-        #    T4 product_name: brand_ner kosong tetapi nama brand ada dalam nama produk
-        #                     → app MESTI papar amaran "brand tidak disahkan"
+        # Teks untuk menyusun calon ikut persamaan nama. Brand turut dimasukkan supaya
+        # susunan tetap bermakna walaupun AI tidak membaca nama produk
+        # (cth. label "Toastem" → produk "GARDENIA TOASTEM ..." naik ke atas).
+        rank_text = " ".join(t for t in [brand, product_text] if t).lower()
+        try:
+            cur.execute("SELECT similarity('a', 'a')")
+            has_trgm = True
+        except Exception:
+            conn.rollback()
+            has_trgm = False
+
+        def ranked(where_sql: str, where_params: list, mtype: str) -> list:
+            """Produk yang memenuhi where_sql, disusun: undi pengguna → persamaan nama."""
+            sim_sql = "similarity(LOWER(COALESCE(p.product_ner, '')), %s)" if has_trgm else "0"
+            cur.execute(
+                f"""
+                SELECT {_PRODUCT_COLUMNS.replace('id,', 'p.id,', 1)},
+                       COALESCE(v.votes, 0) AS votes,
+                       {sim_sql} AS match_score
+                FROM halal_products p
+                LEFT JOIN (
+                    SELECT chosen_product_id, COUNT(*) AS votes
+                    FROM scan_feedback
+                    WHERE read_key = %s AND chosen_product_id IS NOT NULL
+                    GROUP BY chosen_product_id
+                ) v ON v.chosen_product_id = p.id
+                WHERE {where_sql}
+                ORDER BY votes DESC, match_score DESC, p.product_ner
+                LIMIT %s
+                """,
+                ([rank_text] if has_trgm else []) + [key] + where_params + [limit],
+            )
+            out = [dict(r) for r in cur.fetchall()]
+            for r in out:
+                r["match_score"] = round(float(r["match_score"] or 0), 3)
+                r["match_type"] = mtype
+            return out
+
+        # Cari padanan — berhenti di peringkat pertama yang berjaya:
+        #   T1 brand_exact : brand sama tepat               ('LIPTON' = 'Lipton')
+        #   T2 brand_word  : brand sebagai perkataan        ('Agro' dalam 'AGRO COCO')
+        #   T3 product_name: teks ada dalam NAMA PRODUK     ('Quick Bites' → 'GARDENIA QUICK BITES ...')
+        #                    AI sering baca nama siri produk sebagai brand bila logo kecil
+        #   T4 brand_fuzzy : ejaan brand hampir sama        ('Dipton' → 'LIPTON')
+        #                    paling akhir — boleh tersilap (cth. 'Toastem' ≈ 'TOASTBOX')
+        # T3 dan T4 → app papar amaran "brand tidak tepat".
         NORM_BRAND_COL = "REGEXP_REPLACE(LOWER(brand_ner), '[^a-z0-9 ]', '', 'g')"
+        NORM_PRODUCT_COL = "REGEXP_REPLACE(LOWER(p.product_ner), '[^a-z0-9 ]', '', 'g')"
         word_re = r"\m" + re.escape(norm_brand) + r"\M"
-        brands, match_type = [], None
 
         cur.execute(f"SELECT DISTINCT brand_ner AS brand FROM halal_products "
                     f"WHERE {NORM_BRAND_COL} = %s LIMIT 5", (norm_brand,))
         brands = [r["brand"] for r in cur.fetchall() if r["brand"]]
-        if brands:
-            match_type = "brand_exact"
+        match_type = "brand_exact" if brands else None
 
         if not brands and len(norm_brand) >= 3:
             cur.execute(
@@ -1387,77 +1426,39 @@ def _find_candidates(brand: str, product: str = "", keywords=None, limit: int = 
                 (word_re,),
             )
             brands = [r["brand"] for r in cur.fetchall() if r["brand"]]
-            if brands:
-                match_type = "brand_word"
+            match_type = "brand_word" if brands else None
 
-        if not brands and len(norm_brand) >= 4:
-            try:  # AI salah baca 1-2 huruf
-                cur.execute(
-                    f"""
-                    SELECT brand_ner AS brand, MAX(similarity({NORM_BRAND_COL}, %s)) AS sim
-                    FROM halal_products
-                    WHERE brand_ner IS NOT NULL AND LENGTH(brand_ner) < 60
-                      AND ABS(LENGTH(brand_ner) - %s) <= 2
-                      AND similarity({NORM_BRAND_COL}, %s) >= 0.38
-                    GROUP BY brand_ner ORDER BY sim DESC LIMIT 3
-                    """,
-                    (norm_brand, len(norm_brand), norm_brand),
-                )
-                brands = [r["brand"] for r in cur.fetchall() if r["brand"]]
-                if brands:
-                    match_type = "brand_fuzzy"
-            except Exception as e:  # pg_trgm tiada — teruskan tanpa fuzzy
-                conn.rollback()
-                print(f"[Candidates] fuzzy brand dilangkau: {e}")
+        if brands:
+            rows = ranked("p.brand_ner = ANY(%s)", [brands], match_type)
+            cur.close()
+            return {"brands": brands, "candidates": rows}
 
-        if not brands:
-            # T4: rekod tanpa brand_ner, nama brand muncul dalam nama produk
+        if len(norm_brand) >= 4:
+            rows = ranked(f"{NORM_PRODUCT_COL} ~ %s", [word_re], "product_name")
+            if rows:
+                cur.close()
+                return {"brands": [], "candidates": rows}
+
+        if has_trgm and len(norm_brand) >= 4:
             cur.execute(
                 f"""
-                SELECT {_PRODUCT_COLUMNS}, 0 AS votes, 0.0 AS match_score
+                SELECT brand_ner AS brand, MAX(similarity({NORM_BRAND_COL}, %s)) AS sim
                 FROM halal_products
-                WHERE (brand_ner IS NULL OR brand_ner = '')
-                  AND REGEXP_REPLACE(LOWER(product_ner), '[^a-z0-9 ]', '', 'g') ~ %s
-                ORDER BY product_ner LIMIT %s
+                WHERE brand_ner IS NOT NULL AND LENGTH(brand_ner) < 60
+                  AND ABS(LENGTH(brand_ner) - %s) <= 2
+                  AND similarity({NORM_BRAND_COL}, %s) >= 0.38
+                GROUP BY brand_ner ORDER BY sim DESC LIMIT 3
                 """,
-                (word_re, limit),
+                (norm_brand, len(norm_brand), norm_brand),
             )
-            rows = [dict(r, match_type="product_name") for r in cur.fetchall()]
-            cur.close()
-            return {"brands": [], "candidates": rows}
+            brands = [r["brand"] for r in cur.fetchall() if r["brand"]]
+            if brands:
+                rows = ranked("p.brand_ner = ANY(%s)", [brands], "brand_fuzzy")
+                cur.close()
+                return {"brands": brands, "candidates": rows}
 
-        # 2) Produk dari brand tersebut, disusun ikut undi + persamaan nama
-        sim_sql = "0"
-        if product_text:
-            try:
-                cur.execute("SELECT similarity('a', 'a')")
-                sim_sql = "similarity(LOWER(COALESCE(p.product_ner, '')), %s)"
-            except Exception:
-                conn.rollback()
-        sql = f"""
-            SELECT {_PRODUCT_COLUMNS.replace('id,', 'p.id,', 1)},
-                   COALESCE(v.votes, 0) AS votes,
-                   {sim_sql} AS match_score
-            FROM halal_products p
-            LEFT JOIN (
-                SELECT chosen_product_id, COUNT(*) AS votes
-                FROM scan_feedback
-                WHERE read_key = %s AND chosen_product_id IS NOT NULL
-                GROUP BY chosen_product_id
-            ) v ON v.chosen_product_id = p.id
-            WHERE p.brand_ner = ANY(%s)
-            ORDER BY votes DESC, match_score DESC, p.product_ner
-            LIMIT %s
-        """
-        # Urutan %s dalam SQL: [persamaan produk], read_key, senarai brand, limit
-        params = ([product_text.lower()] if sim_sql != "0" else []) + [key, brands, limit]
-        cur.execute(sql, params)
-        rows = [dict(r) for r in cur.fetchall()]
-        for r in rows:
-            r["match_score"] = round(float(r["match_score"] or 0), 3)
-            r["match_type"] = match_type
         cur.close()
-        return {"brands": brands, "candidates": rows}
+        return {"brands": [], "candidates": []}
     finally:
         release_db_connection(conn)
 

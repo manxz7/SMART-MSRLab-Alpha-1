@@ -37,7 +37,8 @@ services:
       DB_PASSWORD: Huffazpro1!
       # Nilai diambil dari fail backend/.env (jangan commit fail .env)
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      VISION_MODEL: ${VISION_MODEL:-qwen/qwen3-vl-8b-instruct}
+      VISION_MODEL: ${VISION_MODEL:-qwen/qwen3-vl-30b-a3b-instruct}
+      VISION_FALLBACK_MODELS: ${VISION_FALLBACK_MODELS:-qwen/qwen3-vl-235b-a22b-instruct,qwen/qwen3-vl-8b-instruct}
     restart: unless-stopped
 
 volumes:

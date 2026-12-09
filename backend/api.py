@@ -37,12 +37,28 @@ from PIL import Image
 #
 # Tetapkan environment variable di server (JANGAN tulis key dalam kod / git):
 #   OPENROUTER_API_KEY = sk-or-v1-...
-#   VISION_MODEL       = qwen/qwen3-vl-8b-instruct   (pilihan, ini lalai)
-#   VISION_BASE_URL    = https://openrouter.ai/api   (pilihan, ini lalai)
+#   VISION_MODEL           = qwen/qwen3-vl-30b-a3b-instruct   (pilihan, ini lalai)
+#   VISION_FALLBACK_MODELS = model sandaran, dipisah koma      (pilihan)
+#   VISION_BASE_URL        = https://openrouter.ai/api        (pilihan, ini lalai)
+#
+# Model sandaran: setiap model di OpenRouter disediakan oleh provider tertentu,
+# dan kapasitinya dikongsi dengan semua pengguna OpenRouter. Bila provider sesak,
+# OpenRouter pulangkan 429 serta-merta (cth. qwen3-vl-8b melalui Parasail, Dis 2026)
+# dan SEMUA scan gagal. Dengan senarai "models", OpenRouter terus cuba model
+# seterusnya dalam permintaan yang sama.
 # ─────────────────────────────────────────────
 LM_STUDIO_URL = os.environ.get("VISION_BASE_URL", "https://openrouter.ai/api")
 LM_STUDIO_KEY = os.environ.get("OPENROUTER_API_KEY", "")
-VISION_MODEL  = os.environ.get("VISION_MODEL", "qwen/qwen3-vl-8b-instruct")
+VISION_MODEL  = os.environ.get("VISION_MODEL", "qwen/qwen3-vl-30b-a3b-instruct")
+_FALLBACKS    = os.environ.get(
+    "VISION_FALLBACK_MODELS",
+    "qwen/qwen3-vl-235b-a22b-instruct,qwen/qwen3-vl-8b-instruct",
+)
+# Model utama + sandaran, tanpa pendua, maksimum 3 (had OpenRouter)
+VISION_MODELS = list(dict.fromkeys(
+    [VISION_MODEL] + [m.strip() for m in _FALLBACKS.split(",") if m.strip()]
+))[:3]
+print(f"[Vision] Model: {VISION_MODELS}")
 
 if not LM_STUDIO_KEY:
     print("[Vision] AMARAN: OPENROUTER_API_KEY tidak ditetapkan — scan produk/logo/premis akan gagal.")
@@ -251,6 +267,7 @@ def _extract_brand_vision(image_bytes: bytes) -> dict:
             },
             json={
                 "model": VISION_MODEL,
+                "models": VISION_MODELS,  # sandaran automatik jika model utama sesak
                 "messages": [
                     {
                         "role": "user",
@@ -382,6 +399,7 @@ def _identify_logo_vision(image_bytes: bytes) -> dict:
             },
             json={
                 "model": VISION_MODEL,
+                "models": VISION_MODELS,  # sandaran automatik jika model utama sesak
                 "messages": [{
                     "role": "user",
                     "content": [
@@ -740,6 +758,7 @@ def _extract_premise_name_vision(image_bytes: bytes) -> list[str]:
             },
             json={
                 "model": VISION_MODEL,
+                "models": VISION_MODELS,  # sandaran automatik jika model utama sesak
                 "messages": [{
                     "role": "user",
                     "content": [

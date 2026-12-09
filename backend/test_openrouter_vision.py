@@ -8,7 +8,7 @@ Cara guna (di Terminal):
     python3 backend/test_openrouter_vision.py logo   gambar_logo_halal.jpg
     python3 backend/test_openrouter_vision.py premis gambar_papan_tanda.jpg
 
-Pilihan: export VISION_MODEL="qwen/qwen3-vl-30b-a3b-instruct" untuk cuba model lain.
+Pilihan: export VISION_MODEL="qwen/qwen3-vl-8b-instruct" untuk cuba model lain.
 """
 import base64
 import json
@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 
 KEY = os.environ.get("OPENROUTER_API_KEY", "")
-MODEL = os.environ.get("VISION_MODEL", "qwen/qwen3-vl-8b-instruct")
+MODEL = os.environ.get("VISION_MODEL", "qwen/qwen3-vl-30b-a3b-instruct")
 
 # Prompt disalin dari api.py (_extract_brand_vision, _identify_logo_vision,
 # _extract_premise_name_vision). Jika prompt dalam api.py diubah, ubah di sini juga.

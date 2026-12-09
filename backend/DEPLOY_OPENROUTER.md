@@ -21,7 +21,8 @@ Tiada library baru. `requirements.txt` dan `Dockerfile` tidak berubah. Fail `jak
 | Nama | Wajib | Nilai |
 |---|---|---|
 | `OPENROUTER_API_KEY` | Ya | Diberi secara berasingan (`sk-or-v1-...`) |
-| `VISION_MODEL` | Tidak | Lalai `qwen/qwen3-vl-8b-instruct` |
+| `VISION_MODEL` | Tidak | Lalai `qwen/qwen3-vl-30b-a3b-instruct` |
+| `VISION_FALLBACK_MODELS` | Tidak | Model sandaran jika model utama sesak (429). Lalai `qwen/qwen3-vl-235b-a22b-instruct,qwen/qwen3-vl-8b-instruct` |
 
 Jangan tulis key dalam `api.py` atau commit ke Git.
 
@@ -55,7 +56,8 @@ kekalkan versi server dan tambah dua baris ini sahaja di bawah `environment:` se
 
 ```yaml
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      VISION_MODEL: ${VISION_MODEL:-qwen/qwen3-vl-8b-instruct}
+      VISION_MODEL: ${VISION_MODEL:-qwen/qwen3-vl-30b-a3b-instruct}
+      VISION_FALLBACK_MODELS: ${VISION_FALLBACK_MODELS:-qwen/qwen3-vl-235b-a22b-instruct,qwen/qwen3-vl-8b-instruct}
 ```
 
 ### Jika guna panel (Dokploy / Coolify / Portainer)
@@ -72,7 +74,7 @@ kekalkan versi server dan tambah dua baris ini sahaja di bawah `environment:` se
    ```
    Jawapan sepatutnya ada `"vision_result": {"brand": "...", ...}` (tidak kosong)
    dan `"detection_method": "vision"`.
-3. Log menunjukkan `[Vision] Sending image to qwen/qwen3-vl-8b-instruct...` diikuti jawapan JSON.
+3. Log semasa start menunjukkan `[Vision] Model: ['qwen/qwen3-vl-30b-a3b-instruct', ...]`.
 
 | Ralat dalam log | Punca |
 |---|---|

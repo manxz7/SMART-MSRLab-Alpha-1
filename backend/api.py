@@ -15,6 +15,7 @@
 
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
 from typing import Optional
+from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
@@ -904,6 +905,7 @@ async def lifespan(app: FastAPI):
     _load_certified_bodies()
     _load_ocr_model()
     _ensure_feedback_table()
+    _load_brand_index()
     yield
 
 
@@ -1545,9 +1547,16 @@ def _identify_one_crop(index: int, image_bytes: bytes) -> dict:
         "label": f"{brand} {product}".strip(),
         "suggested": None,
     }
-    if brand:
-        result["suggested"] = _top_confirmed(brand, product)
+    # "suggested" diisi oleh pemanggil SELEPAS semua thread selesai — 12 thread
+    # yang masing-masing buka sambungan DB boleh menghabiskan pool (maks 10).
     return result
+
+
+def _attach_suggestions(items: list) -> None:
+    """Isi 'suggested' (produk disahkan pengguna) untuk item yang dibaca. Satu thread."""
+    for it in items:
+        if it.get("readable") and it.get("brand"):
+            it["suggested"] = _top_confirmed(it["brand"], it.get("product", ""))
 
 
 # ─────────────────────────────────────────────
@@ -1574,8 +1583,141 @@ def identify_shelf(files: list[UploadFile] = File(...)):
     images = [_read_uploaded_image(f) for f in files]
 
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(6, len(images))) as pool:
+    # Semua crop serentak (≤12): jumlah masa ≈ masa SATU panggilan Qwen
+    with ThreadPoolExecutor(max_workers=len(images)) as pool:
         items = list(pool.map(lambda iv: _identify_one_crop(*iv), enumerate(images)))
+    _attach_suggestions(items)
+    return {"count": len(items), "items": items}
+
+
+# ─────────────────────────────────────────────
+# ENDPOINT 5b-2: Kenal pasti dari TEKS OCR (laju, tanpa AI)
+# ─────────────────────────────────────────────
+# Telefon baca teks setiap crop dengan ML Kit (~0.1 s, di telefon), kemudian
+# endpoint ini padankan teks itu dengan brand JAKIM — tiada panggilan Qwen.
+# Item yang tidak dapat dipadankan dipulangkan readable=false, dan telefon
+# menghantar crop tersebut ke /identify-shelf (Qwen) sebagai sandaran.
+
+class _OcrItem(BaseModel):
+    index: int
+    lines: list[str] = []   # baris teks, TEKS TERBESAR DAHULU (biasanya brand)
+
+
+class _OcrRequest(BaseModel):
+    items: list[_OcrItem]
+
+
+_TEXT_STOPWORDS = {
+    "halal", "original", "classic", "new", "baru", "premium", "fresh", "natural", "special",
+    "extra", "super", "mega", "mini", "pack", "packs", "net", "wt", "weight", "berat",
+    "bersih", "isi", "malaysia", "made", "product", "produk", "brand", "the", "and", "with",
+    "dengan", "dan", "untuk", "for", "flavour", "flavor", "perisa", "rasa", "chocolate",
+    "coklat", "milk", "susu", "tea", "teh", "coffee", "kopi", "roti", "bread", "drink",
+    "minuman", "snack", "biscuit", "biscuits", "kaw", "gold", "lite", "light", "cream",
+    "gram", "kg", "ml", "ltr", "jakim", "mui", "free", "sugar", "gula", "less", "kurang",
+}
+
+_BRAND_INDEX: dict = {}  # brand dinormalkan (huruf kecil) → brand_ner asal
+
+
+def _load_brand_index():
+    """Muat semua brand JAKIM ke memori sekali semasa server start (~ribuan baris)."""
+    global _BRAND_INDEX
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT brand_ner, COUNT(*) FROM halal_products
+            WHERE brand_ner IS NOT NULL AND brand_ner <> '' AND LENGTH(brand_ner) < 80
+            GROUP BY brand_ner
+        """)
+        best: dict = {}
+        for brand, n in cur.fetchall():
+            # "GARDENIA, QUICK BITES" → kedua-dua bahagian dipetakan ke brand asal
+            for part in [brand] + brand.split(","):
+                norm = _normalize_text(part).lower()
+                if len(norm) < 3 or norm in _TEXT_STOPWORDS or norm.isdigit():
+                    continue
+                if norm not in best or n > best[norm][1]:
+                    best[norm] = (brand, n)
+        cur.close()
+        release_db_connection(conn)
+        _BRAND_INDEX = {k: v[0] for k, v in best.items()}
+        print(f"[OCR-match] {len(_BRAND_INDEX)} brand dimuatkan ke memori")
+    except Exception as e:
+        print(f"[OCR-match] AMARAN: gagal muat indeks brand — {e}")
+
+
+def _match_ocr_lines(lines: list) -> dict:
+    """
+    Cari brand JAKIM dalam baris OCR. Baris diproses ikut urutan (teks terbesar
+    dahulu); dalam setiap baris, frasa lebih panjang dicuba dahulu (3→1 perkataan)
+    supaya 'DUTCH LADY' menang atas 'LADY'.
+    """
+    clean = []
+    for ln in lines[:15]:
+        norm = _normalize_text(str(ln)[:80]).lower()
+        if norm:
+            clean.append(norm)
+
+    brand, brand_line, brand_phrase = "", -1, ""
+    for li, norm in enumerate(clean):
+        words = norm.split()
+        for size in (3, 2, 1):
+            for i in range(len(words) - size + 1):
+                phrase = " ".join(words[i:i + size])
+                if len(phrase) < 3 or phrase in _TEXT_STOPWORDS or phrase.isdigit():
+                    continue
+                if phrase in _BRAND_INDEX:
+                    brand, brand_line, brand_phrase = _BRAND_INDEX[phrase], li, phrase
+                    break
+            if brand:
+                break
+        if brand:
+            break
+
+    if not brand:
+        return {"readable": False}
+
+    # Nama produk: baki baris brand + baris seterusnya (bukan nombor/berat)
+    rest = []
+    if brand_line >= 0:
+        leftover = clean[brand_line].replace(brand_phrase, " ").split()
+        if leftover:
+            rest.append(" ".join(leftover))
+    for li, norm in enumerate(clean):
+        if li == brand_line or len(rest) >= 2:
+            continue
+        if len(norm) >= 3 and not re.fullmatch(r"[\d\s\.gmlk]+", norm):
+            rest.append(norm)
+    product = " ".join(rest)[:60].strip().title()
+    nice_brand = brand_phrase.title()
+    return {
+        "readable": True,
+        "brand": nice_brand,
+        "product": product,
+        "keywords": [],
+        "label": f"{nice_brand} {product}".strip()[:40],
+    }
+
+
+@app.post("/identify-text")
+def identify_text(req: _OcrRequest):
+    """
+    Padankan teks OCR (dari ML Kit di telefon) dengan brand JAKIM — tiada AI,
+    jawapan dalam milisaat. Format jawapan sama seperti /identify-shelf, dengan
+    tambahan source="ocr".
+    """
+    if len(req.items) > 24:
+        raise HTTPException(status_code=400, detail="Maximum 24 items per request.")
+    if not _BRAND_INDEX:
+        _load_brand_index()
+    items = []
+    for it in req.items:
+        m = _match_ocr_lines(it.lines)
+        items.append({"index": it.index, "suggested": None, "source": "ocr",
+                      "brand": "", "product": "", "keywords": [], "label": "", **m})
+    _attach_suggestions(items)
     return {"count": len(items), "items": items}
 
 

@@ -155,6 +155,9 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.4.0")
     implementation("androidx.camera:camera-view:1.4.0")
 
+    // Live Scan Rak — YOLO di telefon (LiteRT 1.x: API Java org.tensorflow.lite, tiada isu versi Kotlin)
+    implementation("com.google.ai.edge.litert:litert:1.4.2")
+
     // ── DJI Mobile SDK v4.18 (sama seperti app Flutter) ───────────────────────
     implementation("com.dji:dji-sdk:4.18") {
         exclude(group = "com.dji", module = "library-anti-distortion")

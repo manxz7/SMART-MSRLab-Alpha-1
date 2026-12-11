@@ -36,6 +36,12 @@ import com.smart.msrlab.SmartApplication
 import com.smart.msrlab.data.model.HalalProduct
 import com.smart.msrlab.data.model.ScanResult
 import com.smart.msrlab.data.remote.RetrofitClient
+import com.smart.msrlab.ui.components.PickerRequest
+import com.smart.msrlab.ui.components.ProductPickerHost
+import com.smart.msrlab.ui.components.rememberPickerState
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -60,6 +66,19 @@ fun ScannerScreen(onBack: () -> Unit) {
     var isLoading   by remember { mutableStateOf(false) }
     var result      by remember { mutableStateOf<ScanResult?>(null) }
     var errorMsg    by remember { mutableStateOf<String?>(null) }
+
+    // Module dikongsi: "Produk mana yang anda lihat?" + status halal
+    val picker = rememberPickerState()
+    ProductPickerHost(picker)
+    fun openPicker(r: ScanResult) {
+        scope.launch {
+            val img = selectedUri?.let { loadScaledJpeg(context, it, 1024) }
+            picker.open(PickerRequest(
+                brand = r.visionBrand, product = r.visionProduct, source = "scan_product",
+                image = img, initial = r.candidates, brandFound = r.brandFound,
+            ))
+        }
+    }
 
     // Temp file URI for camera capture
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
@@ -255,7 +274,19 @@ fun ScannerScreen(onBack: () -> Unit) {
             }
 
             // Scan result
-            result?.let { r -> ScanResultCard(result = r) }
+            result?.let { r ->
+                if (r.hasCandidateData) {
+                    // Server baharu → aliran "pilih produk yang tepat" (app belajar)
+                    MatchResultCard(
+                        result = r,
+                        onPick = { openPicker(r) },
+                        onShowSuggested = { c -> picker.showStatus(c.toHalalProduct(), c.votes) },
+                    )
+                } else {
+                    // Server lama → paparan asal
+                    ScanResultCard(result = r)
+                }
+            }
         }
     }
 }
@@ -414,3 +445,97 @@ private fun HalalRecordTile(product: HalalProduct) {
         )
     }
 }
+
+
+// ── Aliran baharu: apa AI baca → cadangan / pilih produk / tiada padanan ──────
+@Composable
+private fun MatchResultCard(
+    result: ScanResult,
+    onPick: () -> Unit,
+    onShowSuggested: (com.smart.msrlab.data.model.ProductCandidate) -> Unit,
+) {
+    val brand = result.visionBrand
+    val suggested = result.suggested
+    val candidates = result.candidates.orEmpty()
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Card(shape = RoundedCornerShape(12.dp)) {
+            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Visibility, null, tint = ScannerGreen)
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text("AI membaca", fontSize = 12.sp, color = Color.Gray)
+                    Text(if (brand.isBlank()) "Brand tidak dapat dibaca"
+                         else "$brand ${result.visionProduct}".trim(),
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        when {
+            suggested != null -> Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFE8F5E9)),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("👥 Disahkan oleh ${suggested.votes} pengguna",
+                        color = Color(0xFF2E7D32), fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(suggested.productName, fontWeight = FontWeight.Bold)
+                    Text(suggested.company, fontSize = 12.sp, color = Color.DarkGray)
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Button(onClick = { onShowSuggested(suggested) }, modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = ScannerGreen)) {
+                            Text("Lihat status halal")
+                        }
+                        TextButton(onClick = onPick) { Text("Bukan ini") }
+                    }
+                }
+            }
+            candidates.isNotEmpty() -> Card(shape = RoundedCornerShape(12.dp)) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("${candidates.size} produk JAKIM ditemui untuk brand ini", fontWeight = FontWeight.SemiBold)
+                    Text("Pilih produk yang sama dengan pembungkusan untuk melihat status halal.",
+                        fontSize = 12.sp, color = Color.Gray)
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = onPick, modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = ScannerGreen)) {
+                        Icon(Icons.Default.Checklist, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Pilih produk yang tepat")
+                    }
+                }
+            }
+            else -> Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3E0)),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(if (brand.isBlank()) "AI tidak dapat membaca brand. Cuba ambil gambar lebih dekat dan terang."
+                         else "Brand \"$brand\" tidak dijumpai dalam direktori halal JAKIM.",
+                        fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text("Ini tidak semestinya bermaksud tidak halal — produk import mungkin disahkan " +
+                        "oleh badan halal luar negara. Semak logo halal (Scan Logo Halal).", fontSize = 12.sp)
+                    if (brand.isNotBlank()) {
+                        TextButton(onClick = onPick) { Text("Laporkan: produk ini tiada dalam senarai") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Gambar untuk maklum balas: dikecilkan supaya upload laju (sisi terpanjang ≤ maxSide). */
+private suspend fun loadScaledJpeg(context: android.content.Context, uri: Uri, maxSide: Int): ByteArray? =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        try {
+            val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                ?: return@withContext null
+            val scale = minOf(1f, maxSide.toFloat() / maxOf(bmp.width, bmp.height))
+            val out = if (scale < 1f) Bitmap.createScaledBitmap(bmp,
+                (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+            ByteArrayOutputStream().use { os ->
+                out.compress(Bitmap.CompressFormat.JPEG, 85, os); os.toByteArray()
+            }
+        } catch (_: Exception) { null }
+    }

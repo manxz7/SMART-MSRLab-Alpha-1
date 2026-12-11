@@ -383,6 +383,7 @@ private fun featureList() = listOf(
     FeatureInfo("Tasbeeh",          Icons.Default.RadioButtonChecked, Color(0xFFA05C2A), "Zikir & tasbih digital",      "tasbeeh"),
     FeatureInfo("Hijri Calendar",   Icons.Default.CalendarMonth,     Color(0xFF7B6D2F), "Takwim Islam",                 "calendar"),
     FeatureInfo("Drone Scanner",    Icons.Default.Flight,            Color(0xFF1565C0), "Scan halal label via DJI Mini 2", "drone"),
+    FeatureInfo("Live Scan Rak",    Icons.Default.CenterFocusStrong, Color(0xFF6A1B9A), "Imbas rak secara langsung",    "live_scan"),
     FeatureInfo("Scan Logo Halal",  Icons.Default.Verified,          Color(0xFF2E7D4F), "Kenal pasti badan pensijilan halal", "logo_scan"),
 )
 

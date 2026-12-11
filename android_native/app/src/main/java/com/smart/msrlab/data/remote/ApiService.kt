@@ -50,6 +50,29 @@ interface ApiService {
         @Part file: MultipartBody.Part,
     ): LogoScanResult
 
+    // ── Modul kenal pasti produk + belajar dari pengguna ──────────────────────
+    // GET /candidates?brand=&product=&limit= — produk JAKIM dari brand yang sepadan
+    @GET("candidates")
+    suspend fun candidates(
+        @Query("brand") brand: String,
+        @Query("product") product: String = "",
+        @Query("limit") limit: Int = 15,
+    ): CandidateResponse
+
+    // POST /scan-feedback — simpan pilihan pengguna (chosen_product_id ATAU not_in_list)
+    @Multipart
+    @POST("scan-feedback")
+    suspend fun scanFeedback(
+        @Part parts: List<MultipartBody.Part>,
+    ): FeedbackResponse
+
+    // POST /identify-shelf — baca nama sehingga 12 crop (field "files")
+    @Multipart
+    @POST("identify-shelf")
+    suspend fun identifyShelf(
+        @Part files: List<MultipartBody.Part>,
+    ): ShelfResponse
+
     // ── POST /scan-premises (drone halal scan, multipart) ─────────────────────
     @Multipart
     @POST("scan-premises")

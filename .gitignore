@@ -96,3 +96,4 @@ flutter/assets/models/*.tflite
 flutter/assets/models/*.mlpackage.zip
 flutter/android/.kotlin/
 backend/poc/export/
+android_native/app/src/main/assets/shelf_yolo11n.tflite

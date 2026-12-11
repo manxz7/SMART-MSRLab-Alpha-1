@@ -106,6 +106,15 @@ fun SmartAppNavigation() {
         composable("scanner") {
             ScannerScreen(onBack = { navController.popBackStack() })
         }
+        composable("live_scan") {
+            com.smart.msrlab.livescan.LiveScanScreen(
+                onBack = { navController.popBackStack() },
+                // "Guna Scan Product" → ganti Live Scan dengan Scan Product
+                onOpenScanner = {
+                    navController.navigate("scanner") { popUpTo("live_scan") { inclusive = true } }
+                },
+            )
+        }
         composable("logo_scan") {
             LogoScanScreen(onBack = { navController.popBackStack() })
         }

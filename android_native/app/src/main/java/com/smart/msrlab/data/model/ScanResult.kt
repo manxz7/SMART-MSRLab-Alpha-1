@@ -17,7 +17,15 @@ data class ScanResult(
     @SerializedName("detection_method") val detectionMethod: String = "none",
     @SerializedName("halal_records")    val halalRecords: List<HalalProduct> = emptyList(),
     @SerializedName("vision_result")    val visionResult: VisionResult? = null,
+    // Medan baharu (server dengan modul kenal pasti + maklum balas).
+    // candidates == null bermaksud server masih versi lama → guna paparan lama.
+    @SerializedName("candidates")       val candidates: List<ProductCandidate>? = null,
+    @SerializedName("brand_found")      val brandFound: Boolean = false,
+    @SerializedName("suggested")        val suggested: ProductCandidate? = null,
 ) {
+    val hasCandidateData: Boolean get() = candidates != null
+    val visionBrand: String get() = visionResult?.brand?.trim().orEmpty()
+    val visionProduct: String get() = visionResult?.product?.trim().orEmpty()
     val confidencePct: Int get() = ((confidence ?: 0.0) * 100).toInt()
     val hasHalalRecords: Boolean get() = halalRecords.isNotEmpty()
     val isVision: Boolean get() = detectionMethod == "vision"

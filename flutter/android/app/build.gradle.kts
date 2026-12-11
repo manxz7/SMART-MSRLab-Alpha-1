@@ -16,9 +16,6 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
 
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_11.toString()
-    }
 
     defaultConfig {
         applicationId = "com.halalcheck.halal_app"
@@ -110,4 +107,11 @@ dependencies {
 
 flutter {
     source = "../.."
+}
+
+// Kotlin 2.3+: kotlinOptions.jvmTarget digantikan dengan compilerOptions
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+    }
 }

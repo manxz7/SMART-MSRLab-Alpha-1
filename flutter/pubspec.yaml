@@ -35,6 +35,8 @@ dependencies:
 
   # Object detection (YOLOv8 on-device)
   flutter_vision: ^2.0.0
+  ultralytics_yolo: ^0.8.1
+  image: ^4.13.1
 
 dev_dependencies:
   flutter_test:
@@ -56,6 +58,7 @@ flutter:
   assets:
     - assets/icon/
     - assets/yolo/
+    - assets/models/
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

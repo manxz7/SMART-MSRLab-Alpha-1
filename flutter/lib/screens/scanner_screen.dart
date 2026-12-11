@@ -143,7 +143,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      "Imbas label produk untuk semak status halal JAKIM",
+                      "Dekatkan kamera ke bungkusan (15–30 cm) supaya NAMA BRAND jelas, elak silau, kemudian tekan Imbas.",
                       style: TextStyle(fontSize: 12, color: primary),
                     ),
                   ),

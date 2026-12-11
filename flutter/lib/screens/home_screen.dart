@@ -9,6 +9,8 @@ import '../services/location_service.dart';
 import '../services/prayer_service.dart';
 import 'calendar_screen.dart';
 import 'drone_screen.dart';
+import '../widgets/live_scan_guide.dart';
+import 'live_scan_screen.dart';
 import 'logo_scan_screen.dart';
 import 'prayer_screen.dart';
 import 'qibla_screen.dart';
@@ -416,6 +418,16 @@ class _HomeScreenState extends State<HomeScreen> {
         color: const Color(0xFF1565C0),
         subtitle: 'Scan halal label via DJI Mini 2',
         screen: const DroneScreen(),
+      ),
+      _FeatureInfo(
+        label: 'Live Scan Rak',
+        icon: Icons.center_focus_strong_rounded,
+        color: const Color(0xFF6A1B9A),
+        // Telefon yang pernah diukur perlahan → cadangkan Scan Product
+        subtitle: DevicePerformance.savedTier == PerfTier.slow
+            ? 'Telefon perlahan — cuba Scan Product'
+            : 'Imbas rak secara langsung',
+        screen: const LiveScanScreen(),
       ),
       _FeatureInfo(
         label: 'Scan Logo Halal',

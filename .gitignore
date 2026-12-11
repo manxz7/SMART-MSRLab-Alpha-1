@@ -90,3 +90,9 @@ lotus_images/
 # =============================================================================
 Thumbs.db
 desktop.ini
+
+# Model YOLO Live Scan — tidak diedarkan dalam repo awam (lihat flutter/assets/models/README.md)
+flutter/assets/models/*.tflite
+flutter/assets/models/*.mlpackage.zip
+flutter/android/.kotlin/
+backend/poc/export/
